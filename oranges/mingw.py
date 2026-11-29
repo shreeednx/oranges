@@ -8,10 +8,12 @@ ORANGES_MINGW_PREFIX=<prefix> (oranges.pkgconf reads <prefix>/lib/pkgconfig), or
 ~/.local/opt/msys2-clang64, on Windows %LOCALAPPDATA%\\oranges\\msys2-clang64.
 
 FFmpeg is not MSYS2's: theirs pulls in 124 packages (Python, llama.cpp, x265, ...), and the movie player needs three
-decoders. It is built, on Linux only (on Windows it is left out, or copied from a prefix made on Linux), from
-FFmpeg's release with llvm-mingw (ORANGES_MINGW, default /opt/llvm-mingw): libavcodec and
-libavutil as DLLs, the VP8, VP9 and H.264 decoders and parsers only (nn_movie.c's), LGPL, with its x86 assembly (VP9
-is several times slower without), for which nasm is built from source first, for this machine.
+decoders. It is built from FFmpeg's release with llvm-mingw (oranges.mingw_dir): libavcodec and libavutil as DLLs, the
+VP8, VP9 and H.264 decoders and parsers only (nn_movie.c's), LGPL, with its x86 assembly (VP9 is several times slower
+without), which takes nasm. On Linux the system's shell and make run its build, and nasm is built from source first,
+for this machine. On Windows MSYS2's do: bash, make and the few tools FFmpeg's build uses, from MSYS2's own repository
+into <prefix>/.cache/msys (nothing is installed, and no MSYS2 is needed), and the CLANG64 package of nasm. There the
+prefix is /oranges to them (their fstab), so a user's folder with spaces in its name does no harm.
 
     python -m oranges.mingw [--prefix DIR] [--no-ffmpeg] [package ...]   (default: the libraries the build uses)
 
@@ -25,6 +27,7 @@ import argparse
 import hashlib
 import io
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -34,9 +37,12 @@ import urllib.request
 from compression import zstd
 from pathlib import Path
 
-from . import mingw_dir, tools_dir
+from . import NO_WINDOW, mingw_dir, tools_dir
 
 REPO = "https://repo.msys2.org/mingw/clang64/"
+MSYS_REPO = "https://repo.msys2.org/msys/x86_64/"
+# (what FFmpeg's configure and make run, and the runtime they are all built on, which no package names as a dependency)
+MSYS_TOOLS = ("msys2-runtime", "bash", "coreutils", "diffutils", "gawk", "grep", "make", "sed")
 PREFIX = "mingw-w64-clang-x86_64-"
 DEFAULT_DIR = tools_dir("msys2-clang64")   # (Windows: %LOCALAPPDATA%\oranges\msys2-clang64)
 # (SDL3: the window, input and sound; the Vulkan loader; libopus: the Opus decoder; FFmpeg: the opening movie)
@@ -82,13 +88,14 @@ def _bare(dep: str) -> str:
     return re.split(r"[<>=]", dep, maxsplit=1)[0]
 
 
-def closure(db: dict[str, dict], wanted: list[str]) -> list[str]:
-    """the packages wanted and everything they depend on, by name (provides resolved)"""
+def closure(db: dict[str, dict], wanted: list[str], start: str = PREFIX) -> list[str]:
+    """the packages wanted (names without start, or with it) and everything they depend on, by name (provides
+    resolved)"""
     provides = {}
     for name, p in db.items():
         for prov in p["provides"]:
             provides.setdefault(_bare(prov), name)
-    seen, todo = [], [w if w.startswith(PREFIX) else PREFIX + w for w in wanted]
+    seen, todo = [], [w if w.startswith(start) else start + w for w in wanted]
     while todo:
         name = todo.pop()
         name = name if name in db else provides.get(name, name)
@@ -101,6 +108,41 @@ def closure(db: dict[str, dict], wanted: list[str]) -> list[str]:
     return sorted(seen)
 
 
+def _package(repo: str, p: dict, cache: Path, say=print) -> bytes:
+    """a package's tar, from the cache or downloaded, checked against the database's SHA-256"""
+    pkg = cache / p["filename"]
+    if not (pkg.exists() and hashlib.sha256(pkg.read_bytes()).hexdigest() == p["sha256"]):
+        data = _get(repo + p["filename"])
+        if hashlib.sha256(data).hexdigest() != p["sha256"]:
+            raise SystemExit("%s: the download's SHA-256 is not the database's" % p["filename"])
+        pkg.write_bytes(data)
+        say("  fetched %s (%.1f MB)" % (p["filename"], len(data) / 1e6))
+    raw = pkg.read_bytes()
+    return zstd.decompress(raw) if raw[:4] == b"\x28\xb5\x2f\xfd" else raw
+
+
+def _unpack(raw: bytes, top: str, dest: Path) -> None:
+    """a package's files under top ("clang64/") into dest, without it; nothing that leaves dest. On Windows, where
+    making links takes a privilege, a link is a copy of the file it names"""
+    with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+        members, links = [], []
+        for m in tar:
+            if not m.name.startswith(top) or m.name == top:
+                continue
+            m.name = m.name[len(top):]
+            if os.name == "nt" and (m.issym() or m.islnk()):
+                links.append((m.name, m.linkname.removeprefix(top) if m.islnk()
+                              else posixpath.normpath(posixpath.join(posixpath.dirname(m.name), m.linkname))))
+            else:
+                members.append(m)
+        tar.extractall(dest, members=members, filter="data")
+    root = dest.resolve()
+    for name, target in links:
+        src, dst = (dest / target).resolve(), (dest / name).resolve()
+        if root in src.parents and root in dst.parents and src.is_file():
+            shutil.copy2(src, dst)
+
+
 def install(prefix: Path, wanted: list[str], say=print) -> list[str]:
     prefix.mkdir(parents=True, exist_ok=True)
     cache = prefix / ".cache"
@@ -109,26 +151,34 @@ def install(prefix: Path, wanted: list[str], say=print) -> list[str]:
     names = closure(db, wanted)
     say("%d packages: %s" % (len(names), " ".join(n.removeprefix(PREFIX) for n in names)))
     for name in names:
-        p = db[name]
-        pkg = cache / p["filename"]
-        if not (pkg.exists() and hashlib.sha256(pkg.read_bytes()).hexdigest() == p["sha256"]):
-            data = _get(REPO + p["filename"])
-            if hashlib.sha256(data).hexdigest() != p["sha256"]:
-                raise SystemExit("%s: the download's SHA-256 is not the database's" % p["filename"])
-            pkg.write_bytes(data)
-            say("  fetched %s (%.1f MB)" % (p["filename"], len(data) / 1e6))
-        raw = pkg.read_bytes()
-        raw = zstd.decompress(raw) if raw[:4] == b"\x28\xb5\x2f\xfd" else raw
-        with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
-            members = []
-            for m in tar:   # (only the clang64/ tree, without its leading folder; nothing that leaves the prefix)
-                if not m.name.startswith("clang64/") or m.name == "clang64/":
-                    continue
-                m.name = m.name[len("clang64/"):]
-                members.append(m)
-            tar.extractall(prefix, members=members, filter="data")
+        _unpack(_package(REPO, db[name], cache, say), "clang64/", prefix)
     (prefix / ".packages").write_text("".join("%s %s\n" % (n, db[n]["version"]) for n in names))
     return names
+
+
+def msys_tools(prefix: Path, say=print) -> Path:
+    """(Windows) MSYS2's shell and make in <prefix>/.cache/msys, the prefix mounted there as /oranges, and nasm in
+    <prefix>/.cache/nasm: the msys folder"""
+    cache = prefix / ".cache"
+    root, nasm = cache / "msys", cache / "nasm"
+    db = read_db(_get(MSYS_REPO + "msys.db"))
+    names = closure(db, list(MSYS_TOOLS), "")
+    clang = read_db(_get(REPO + "clang64.db"))
+    nasm_names = closure(clang, ["nasm"])
+    say("  FFmpeg's build tools: %s" % " ".join(names + ["nasm"]))
+    for folder in (root, nasm):
+        shutil.rmtree(folder, ignore_errors=True)
+    for name in names:   # (usr/bin only: the programs and their DLLs)
+        _unpack(_package(MSYS_REPO, db[name], cache, say), "usr/bin/", root / "usr" / "bin")
+    for name in nasm_names:
+        _unpack(_package(REPO, clang[name], cache, say), "clang64/bin/", nasm)
+    for d in ("tmp", "etc", "oranges"):
+        (root / d).mkdir()
+    where = str(prefix.resolve()).replace("\\", "/").replace(" ", "\\040")   # (fstab's spelling of a space)
+    (root / "etc" / "fstab").write_text("%s /oranges ntfs binary,noacl,posix=0,user 0 0\n"
+                                        "none / cygdrive binary,noacl,posix=0,user 0 0\n" % where,
+                                        encoding="utf-8", newline="\n")
+    return root
 
 
 def _source(cache: Path, name: str, say=print) -> Path:
@@ -151,63 +201,100 @@ def _source(cache: Path, name: str, say=print) -> Path:
 
 
 def _run(cmd: list[str], cwd: Path, env: dict, what: str):
-    r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+    r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
     if r.returncode:
         raise SystemExit("%s failed:\n%s%s" % (what, r.stdout[-3000:], r.stderr[-3000:]))
 
 
+FFMPEG_CONFIGURE = [
+    "--enable-cross-compile", "--arch=x86_64", "--target-os=mingw32", "--cross-prefix=x86_64-w64-mingw32-",
+    "--cc=x86_64-w64-mingw32-clang", "--cxx=x86_64-w64-mingw32-clang++", "--x86asmexe=nasm", "--pkg-config=false",
+    "--disable-everything", "--disable-autodetect", "--disable-programs", "--disable-doc", "--disable-network",
+    "--disable-avdevice", "--disable-avformat", "--disable-avfilter", "--disable-swresample", "--disable-swscale",
+    "--enable-shared", "--disable-static", "--enable-w32threads", "--enable-decoder=" + FFMPEG_DECODERS,
+    "--enable-parser=" + FFMPEG_DECODERS]
+
+
+def ffmpeg_key() -> str:
+    """what <prefix>/.ffmpeg says of the FFmpeg built there: the release and how it was configured"""
+    return hashlib.sha256("\0".join([SOURCES["ffmpeg"][1]] + FFMPEG_CONFIGURE).encode()).hexdigest()
+
+
+def _windows_env(root: Path, mingw: Path) -> dict[str, str]:
+    """the environment FFmpeg's build runs in on Windows: only its own tools on PATH, nothing that changes what they
+    do"""
+    drop = ("CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "MAKEFLAGS", "MAKELEVEL", "SHELL", "BASH_ENV",
+            "ENV", "TMPDIR", "PWD", "OLDPWD", "CDPATH", "GREP_OPTIONS")
+    env = {k: v for k, v in os.environ.items() if k.upper() not in drop and not k.upper().startswith("MSYS")}
+    env["MSYSTEM"] = "CLANG64"
+    env["PATH"] = os.pathsep.join([str(mingw), str(root.parent / "nasm"), str(root / "usr" / "bin"),
+                                   os.path.join(os.environ.get("SYSTEMROOT", r"C:\Windows"), "System32")])
+    return env
+
+
 def build_ffmpeg(prefix: Path, say=print) -> None:
-    """FFmpeg's libavcodec and libavutil for MinGW, into the prefix (nasm built first, for this machine)"""
+    """FFmpeg's libavcodec and libavutil for MinGW, into the prefix"""
     cache = prefix / ".cache"
     cache.mkdir(parents=True, exist_ok=True)
     mingw = mingw_dir() / "bin"
-    if not shutil.which("x86_64-w64-mingw32-clang", path=str(mingw)) and not shutil.which("x86_64-w64-mingw32-clang"):
-        raise SystemExit("x86_64-w64-mingw32-clang not found: set ORANGES_MINGW to llvm-mingw's folder")
+    if not shutil.which("x86_64-w64-mingw32-clang", path=str(mingw)) and (
+            os.name == "nt" or not shutil.which("x86_64-w64-mingw32-clang")):
+        raise SystemExit("x86_64-w64-mingw32-clang not found: %s set ORANGES_MINGW to llvm-mingw's folder" % (
+            "run `python -m oranges.wintools` first, or" if os.name == "nt" else ""))
     jobs = str(os.cpu_count() or 4)
-    tools = cache / "tools"
-    nasm = tools / "nasm"
-    if not nasm.exists():
-        src = _source(cache, "nasm", say)
-        say("  building nasm")
-        env = dict(os.environ)
-        _run(["./configure", "-q"], src, env, "nasm's configure")
-        _run(["make", "-j" + jobs, "nasm"], src, env, "nasm")
-        tools.mkdir(exist_ok=True)
-        shutil.copy2(src / "nasm", nasm)
+    if os.name == "nt":
+        root = msys_tools(prefix, say)
+        env, bash = _windows_env(root, mingw), str(root / "usr" / "bin" / "bash.exe")
+        make = str(root / "usr" / "bin" / "make.exe")
+    else:
+        tools = cache / "tools"
+        nasm = tools / "nasm"
+        if not nasm.exists():
+            src = _source(cache, "nasm", say)
+            say("  building nasm")
+            env = dict(os.environ)
+            _run(["./configure", "-q"], src, env, "nasm's configure")
+            _run(["make", "-j" + jobs, "nasm"], src, env, "nasm")
+            tools.mkdir(exist_ok=True)
+            shutil.copy2(src / "nasm", nasm)
+        env = dict(os.environ, PATH=os.pathsep.join([str(mingw), str(tools), os.environ.get("PATH", "")]))
+        make = "make"
     src = _source(cache, "ffmpeg", say)
     build = cache / ("build-" + src.name)
     shutil.rmtree(build, ignore_errors=True)
-    build.mkdir()
-    env = dict(os.environ, PATH=os.pathsep.join([str(mingw), str(tools), os.environ.get("PATH", "")]))
-    say("  building %s (decoders %s)" % (src.name, FFMPEG_DECODERS))
-    _run([str(src / "configure"), "--prefix=" + str(prefix), "--enable-cross-compile", "--arch=x86_64",
-          "--target-os=mingw32", "--cross-prefix=x86_64-w64-mingw32-", "--cc=x86_64-w64-mingw32-clang",
-          "--cxx=x86_64-w64-mingw32-clang++", "--x86asmexe=nasm", "--pkg-config=false",
-          "--disable-everything", "--disable-autodetect", "--disable-programs", "--disable-doc", "--disable-network",
-          "--disable-avdevice", "--disable-avformat", "--disable-avfilter", "--disable-swresample",
-          "--disable-swscale", "--enable-shared", "--disable-static", "--enable-w32threads",
-          "--enable-decoder=" + FFMPEG_DECODERS, "--enable-parser=" + FFMPEG_DECODERS], build, env,
-         "FFmpeg's configure")
-    _run(["make", "-j" + jobs], build, env, "FFmpeg")
-    _run(["make", "install"], build, env, "FFmpeg's install")
+    say("  building %s (decoders %s)%s" % (src.name, FFMPEG_DECODERS,
+                                           ": a few minutes on Windows" if os.name == "nt" else ""))
+    if os.name == "nt":   # (in the sources' own folder, a copy, by the paths of the shell's mount: no spaces in any)
+        shutil.copytree(src, build)
+        there = "/oranges/.cache/" + build.name
+        _run([bash, "-c", 'cd "$1" && shift && ./configure "$@"', "bash", there, "--prefix=/oranges",
+              "--host-cc=x86_64-w64-mingw32-clang"] + FFMPEG_CONFIGURE, build, env, "FFmpeg's configure")
+        for args, what in ((["-j" + jobs], "FFmpeg"), (["install"], "FFmpeg's install")):
+            _run([make, "-C", there] + args, build, env, what)
+    else:
+        build.mkdir()
+        _run([str(src / "configure"), "--prefix=" + str(prefix)] + FFMPEG_CONFIGURE, build, env, "FFmpeg's configure")
+        _run([make, "-j" + jobs], build, env, "FFmpeg")
+        _run([make, "install"], build, env, "FFmpeg's install")
     licenses = prefix / "share" / "licenses" / "ffmpeg"   # (where MSYS2's packages keep theirs)
     licenses.mkdir(parents=True, exist_ok=True)
     for f in ("LICENSE.md", "COPYING.LGPLv2.1"):
         shutil.copy2(src / f, licenses / f)
-    with open(prefix / ".packages", "a") as f:
-        f.write("%s (built: libavcodec, libavutil; %s)\n" % (src.name, FFMPEG_DECODERS))
+    (prefix / ".ffmpeg").write_text(ffmpeg_key() + "\n")
 
 
 def ffmpeg(prefix: Path, say=print) -> None:
-    """FFmpeg for the prefix: built here, except on Windows, whose Python cannot run its configure and make: there a
-    prefix's FFmpeg (copied from one made on Linux) is kept, else the build goes without"""
-    if os.name != "nt":
-        build_ffmpeg(prefix, say)
-    elif any((prefix / "bin").glob("avcodec-*.dll")):
+    """FFmpeg for the prefix: built, unless (on Windows, where that takes minutes) the prefix holds this one, or one
+    copied from a prefix made elsewhere"""
+    stamp = prefix / ".ffmpeg"
+    there = any((prefix / "bin").glob("avcodec-*.dll"))
+    if os.name == "nt" and there and (not stamp.exists() or stamp.read_text().strip() == ffmpeg_key()):
         say("FFmpeg: keeping the one in %s" % prefix)
     else:
-        say("FFmpeg is left out: it can't be built on Windows, so the port skips the movies. For them, make this\n"
-            "folder on Linux (python -m oranges.mingw there) and copy its contents, without .cache, into %s" % prefix)
+        build_ffmpeg(prefix, say)
+    with open(prefix / ".packages", "a") as f:
+        f.write("ffmpeg (libavcodec, libavutil; %s)\n" % FFMPEG_DECODERS)
 
 
 def main(argv: list[str] | None = None) -> int:

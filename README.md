@@ -129,7 +129,7 @@ built from source) into `~/.local/opt/msys2-clang64`:
 
 ### On Windows
 
-**The build has only been tried under wine, not completed on real Windows.** You need Python 3.14 or newer and git. In
+You need Python 3.14 or newer and git. In
 PowerShell, in the checkout, fetch the tools (a Python to build with and llvm-mingw, into
 `%LOCALAPPDATA%\oranges\wintools`) and then the libraries (into `%LOCALAPPDATA%\oranges\msys2-clang64`):
 
@@ -149,9 +149,9 @@ Then build the port with the fetched Python, and start `work\build-windows\orang
 
 oranges finds the fetched llvm-mingw and libraries by itself; `ORANGES_MINGW` and `ORANGES_MINGW_PREFIX` choose others.
 
-**Movies:** FFmpeg can't be built on Windows, so `oranges.mingw` leaves it out there and the port skips the movies. To
-include them, run `python -m oranges.mingw` on Linux, then copy the contents of `~/.local/opt/msys2-clang64` (without
-its `.cache` folder) into `%LOCALAPPDATA%\oranges\msys2-clang64` before building.
+**Movies:** `oranges.mingw` also builds FFmpeg for the movies (about 3 minutes), with a shell and `make` it fetches from
+MSYS2 into its own folder: you don't need MSYS2 yourself. `--no-ffmpeg` leaves FFmpeg out (the port then skips the
+movies). An FFmpeg already in the folder is kept.
 
 **A certificate error while downloading** (`CERTIFICATE_VERIFY_FAILED`) can happen on a fresh Windows, which installs
 root certificates only when Windows programs need them. Connect to the failing server once with
@@ -396,8 +396,7 @@ libraries (this also needs `cmake`, `make`, `wayland-scanner` for SDL3's Wayland
 .venv/bin/python -m oranges.release linux
 ```
 
-For Windows, run these on Windows, or on Linux with llvm-mingw as above (FFmpeg as described under
-[On Windows](#on-windows)):
+For Windows, run these on Windows, or on Linux with llvm-mingw as above:
 
 ```bash
 .venv/bin/python -m oranges.wintools

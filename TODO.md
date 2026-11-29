@@ -720,9 +720,13 @@ The differences live in `host/hos_port.h` / `hos_port.c`:
   - Show FPS (the F1 menu's Graphics tab, `HOS_SHOW_FPS`): the frame rate in the picture's corner, screenshots included
 - [ ] The kernel's new waits on Linux: not built or run there yet (frames, and many runs at once, as under "Done: the
       intermittent frame stall")
-- [ ] FFmpeg for a build made only on Windows (prebuilt DLLs, or building it in an MSYS2 shell): without it the movies
-      are skipped. (The port gets past the opening movie without
-      FFmpeg, onto the island: 2026-11-29)
+- [x] FFmpeg for a build made only on Windows (2026-11-29): `oranges.mingw` fetches bash, make and what else FFmpeg's
+      build uses from MSYS2's own repository (16 packages, 29 MB unpacked, in `<prefix>/.cache/msys`) and nasm from
+      CLANG64's, and builds FFmpeg with wintools' llvm-mingw: 2-3 minutes from nothing, x86 assembly included, also in
+      a folder with a space in its name. Checked: a release built on Windows with it, its pipeline's port, and the
+      opening movie played through (VP9 1920x1080, 29.9 fps) onto the landing scene. Without FFmpeg the port gets past
+      the movie onto the island too
+- [ ] The Linux side of that change (`build_ffmpeg` shares its configure flags): not run on Linux yet
 - [ ] A fresh Windows fails the downloads with `CERTIFICATE_VERIFY_FAILED` (seen from GitHub's asset server: Python
       doesn't make Windows fetch a missing root). The README has the `curl.exe` workaround; the downloaders could fall
       back to `curl.exe` (the SHA-256s are checked either way)
