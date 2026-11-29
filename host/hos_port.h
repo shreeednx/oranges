@@ -3,9 +3,11 @@
    The Windows build is MinGW-w64 (llvm-mingw, UCRT, cross-compiled: oranges/build.py's windows target). Its
    winpthreads, dirent.h, clock_gettime and stat cover most of the POSIX the host uses; the rest is here, so the other
    files call one function and keep no #ifdef of their own (the crash handler in hos_log.c is the exception: it is all
-   platform). Two winpthreads gaps matter to the kernel: a condition variable can't wait on CLOCK_MONOTONIC
-   (pthread_condattr_setclock fails, and a deadline is taken as wall-clock time), and nanosleep sleeps whole
-   milliseconds (0.2 ms is no sleep at all); hos_cond_wait_until and hos_sleep_ns are the portable forms. */
+   platform). Three winpthreads gaps matter to the kernel: a condition variable can't wait on CLOCK_MONOTONIC
+   (pthread_condattr_setclock fails, and a deadline is taken as wall-clock time), its mutexes and condition variables
+   are semaphores and events, whose every wake takes several system calls (the kernel's lock and wakes held the game to
+   18-25 fps), and nanosleep sleeps whole milliseconds (0.2 ms is no sleep at all); HosLock, HosCond and hos_sleep_ns
+   are the portable forms. */
 #ifndef HOS_PORT_H
 #define HOS_PORT_H
 
@@ -45,9 +47,24 @@ void hos_port_stopped(const char *why);
 
 /* time */
 void hos_sleep_ns(int64_t ns);   /* sleep at least ns, interrupted or not */
-void hos_cond_init_monotonic(pthread_cond_t *cv);
-/* wait on cv until a CLOCK_MONOTONIC deadline: pthread_cond_timedwait's results (0, ETIMEDOUT) */
-int hos_cond_wait_until(pthread_cond_t *cv, pthread_mutex_t *m, const struct timespec *deadline);
+/* a lock and a condition variable for the kernel (pthreads on Linux, an SRW lock and a CONDITION_VARIABLE on Windows).
+   HOS_LOCK_INIT is a lock's initializer; a condition variable takes hos_cond_init. Waits end spuriously too. */
+#ifdef _WIN32
+typedef struct { void *p; } HosLock;
+typedef struct { void *p; } HosCond;
+#define HOS_LOCK_INIT {NULL}
+#else
+typedef struct { pthread_mutex_t m; } HosLock;
+typedef struct { pthread_cond_t c; } HosCond;
+#define HOS_LOCK_INIT {PTHREAD_MUTEX_INITIALIZER}
+#endif
+void hos_lock(HosLock *l);
+void hos_unlock(HosLock *l);
+void hos_cond_init(HosCond *cv);
+void hos_cond_signal(HosCond *cv);
+void hos_cond_broadcast(HosCond *cv);
+/* wait on cv (l held), until a CLOCK_MONOTONIC deadline unless it is NULL: 0, or ETIMEDOUT once it passed */
+int hos_cond_wait(HosCond *cv, HosLock *l, const struct timespec *deadline);
 struct tm *hos_localtime(time_t t, struct tm *out, int32_t *gmtoff, char zone[8]);   /* zone: "CET" or "+01" */
 struct tm *hos_gmtime(time_t t, struct tm *out);
 time_t hos_timegm(struct tm *t);

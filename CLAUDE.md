@@ -157,14 +157,14 @@ of the pipeline take `creationflags=NO_WINDOW` (oranges/__init__.py): the GUI's 
   while it is open. `HOS_CONTROL`'s `MENU <action>|KEY <name>|PAD <name>` drive it; `tests/test_host_menu.py` builds
   the three C files alone (no SDL, no game). A new tab or setting: a row in `hos_menu.c` (`settings_def` with its tab,
   `build_rows`); read it with `hos_setting` where it applies. Tabs: Graphics (Console mode, Full screen, V-Sync,
-  Scaling, and Sharpness only while Scaling is FSR 1) and Controls. Scaling's FSR 1 is `host/vk/vk_fsr.cpp`: AMD's
+  Scaling, and Sharpness only while Scaling is FSR 1, Show FPS) and Controls. Scaling's FSR 1 is `host/vk/vk_fsr.cpp`: AMD's
   EASU then RCAS on the picture's gamma-encoded values (the game presents UNORM), when the window is larger than the
   picture; its passes are `host/vk/shaders/fsr1_*.comp` on `third_party/fidelityfx-fsr1` (the SDK's FSR 1 headers,
   unchanged, MIT), compiled by `python -m oranges.shaders` into checked-in headers (a build needs no glslang;
   `tests/test_shaders.py` checks them against their sources). Console mode is what `nn::oe` reports: docked renders
   1920x1080, handheld 1280x720 (its window texture stays 1920x1080, cropped); a change goes to the running game as the console's OperationModeChanged /
   PerformanceModeChanged messages (`TryPopNotificationMessage`), and the game re-renders at the new size at once.
-  `HOS_HANDHELD=0/1` and `HOS_VSYNC=0/1` set those two for a run (unsaved).
+  `HOS_HANDHELD=0/1`, `HOS_VSYNC=0/1` and `HOS_SHOW_FPS=0/1` set those for a run (unsaved).
   The gamepad's sticks go through the bindings too (by direction, analog). Started by Steam (`SteamGameId`), the window
   is X11 (XWayland): Steam Input keeps its Desktop layout (keyboard and mouse) for a native Wayland window;
   `HOS_WAYLAND=1` keeps Wayland.
@@ -174,8 +174,10 @@ of the pipeline take `creationflags=NO_WINDOW` (oranges/__init__.py): the GUI's 
   them.
 - `host/hos_port.h` / `hos_port.c`: what Linux and Windows do differently (guest window pages, sleeps and monotonic
   timed waits, positional file I/O, renames, the exe's path, time zones, the `HOS_CONTROL` FIFO or named pipe). Call
-  these rather than the POSIX ones in host code: winpthreads can't wait on CLOCK_MONOTONIC and its `nanosleep` sleeps
-  whole milliseconds; MinGW's `open` needs `O_BINARY`. `host/win/`: the Windows manifest (UTF-8 code page) and `.rc`.
+  these rather than the POSIX ones in host code: winpthreads can't wait on CLOCK_MONOTONIC, its mutexes and condition
+  variables are slow to wake (the kernel uses `HosLock` / `HosCond`), and its `nanosleep` sleeps whole milliseconds;
+  MinGW's `open` needs `O_BINARY`. The guest window is many 64 MB reservations on Windows (`VM_BLOCK`: one large one
+  made every Vulkan import take 8 ms). `host/win/`: the Windows manifest (UTF-8 code page) and `.rc`.
   The Windows build (`oranges/build.py`'s docstring) links winpthreads and libc++ statically; its libraries come from
   `oranges/mingw.py`'s prefix (MSYS2 CLANG64's SDL3, Vulkan loader, opus; FFmpeg built from source with only the
   movie's decoders), whose `.pc` files `oranges/pkgconf.py` reads (no pkg-config; the prefix may move), and the build copies the DLLs and their licence texts beside the exe. It runs under wine as on

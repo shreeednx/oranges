@@ -3,8 +3,10 @@
    Each guest thread is a host thread with its own guest context and thread-local region. Its entry is the SDK's own
    thread entry (nn::os), which sets up the thread's TLS itself, as on the console.
 
-   Synchronization follows Horizon's semantics, under one kernel lock (klock) with one condition variable (kwake)
-   that every state change broadcasts. Simple and correct; a waiter re-checks its own condition when woken.
+   Synchronization follows Horizon's semantics, under one kernel lock (klock). Each thread waits on its own condition
+   variable, and a state change wakes the threads it concerns (kwake_up, sync_wake); a woken waiter re-checks its own
+   condition. (One condition variable that every change broadcast woke ~55 threads each time, to queue for klock and
+   sleep again: cheap with Linux's futexes, 18-25 fps on Windows.)
      - mutexes (ArbitrateLock/Unlock): the guest word holds the owner's handle, with bit 30 set while others wait. The
        kernel hands the mutex to the waiter it wakes.
      - condition variables (WaitProcessWideKeyAtomic / SignalProcessWideKey): the wait releases the mutex, and a woken
@@ -17,6 +19,7 @@
    per-thread slots are indexed by it (f_086410b0). With every thread on core 0 they collided and the frame loop's
    barriers never let go. */
 #include "hos.h"
+#include "hos_port.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -37,8 +40,8 @@
 #define IDEAL_CORE_USE_PROCESS (-2)
 #define IDEAL_CORE_NO_UPDATE (-3)
 
-static pthread_mutex_t klock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t kwake;   /* (CLOCK_MONOTONIC, set up in hos_kernel_init) */
+static HosLock klock = HOS_LOCK_INIT;
+static HosCond kother;   /* (WaitSynchronization on a host thread that is no guest thread) */
 
 typedef struct KThread {
     Ctx ctx;
@@ -50,7 +53,10 @@ typedef struct KThread {
     pthread_t host;
     int tid;                        /* the host thread's id (its /proc/<pid>/task entry), for HOS_SAMPLE */
     /* what the thread waits for, if anything */
-    enum { W_NONE, W_MUTEX, W_CONDVAR, W_ARBITER } wait;
+    HosCond wake;                   /* what it sleeps on (kwait) */
+    enum { W_NONE, W_MUTEX, W_CONDVAR, W_ARBITER, W_SYNC } wait;
+    const uint32_t *sync;           /* W_SYNC: the handles it waits for (guest memory), and how many */
+    int nsync;
     uint64_t wait_addr, wait_key;   /* the mutex word; the condition variable's key */
     int woken, cancel;              /* handed the mutex / signalled; CancelSynchronization pending */
     uint64_t seq;                   /* when it began waiting (FIFO among equals) */
@@ -69,20 +75,20 @@ static uint64_t wait_seq;
 static __thread KThread *self;
 
 void hos_kernel_init(void) {
-    hos_cond_init_monotonic(&kwake);
+    hos_cond_init(&kother);
 }
 
 /* ---- handles */
 
 uint32_t hos_handle_new(int kind, void *obj, uint64_t a, uint64_t b, uint64_t c) {
-    pthread_mutex_lock(&klock);
+    hos_lock(&klock);
     for (uint32_t i = 1; i < MAX_HANDLES; i++)
         if (handles[i].kind == H_FREE) {
             handles[i].kind = kind, handles[i].obj = obj, handles[i].a = a, handles[i].b = b, handles[i].c = c;
-            pthread_mutex_unlock(&klock);
+            hos_unlock(&klock);
             return 0x1000u | i;
         }
-    pthread_mutex_unlock(&klock);
+    hos_unlock(&klock);
     hos_fatal(NULL, "out of handles");
 }
 
@@ -94,10 +100,10 @@ static int slot_of(uint32_t h) {
 }
 
 void *hos_handle_object(uint32_t h, int kind) {
-    pthread_mutex_lock(&klock);
+    hos_lock(&klock);
     const int i = slot_of(h);
     void *obj = i >= 0 && handles[i].kind == kind ? handles[i].obj : NULL;
-    pthread_mutex_unlock(&klock);
+    hos_unlock(&klock);
     return obj;
 }
 
@@ -117,9 +123,24 @@ static int deadline_of(int64_t ns, struct timespec *ts) {
     return 1;
 }
 
-/* wait for a broadcast: 0, or ETIMEDOUT once the deadline passed */
+/* wait to be woken: 0, or ETIMEDOUT once the deadline passed */
 static int kwait(int timed, const struct timespec *ts) {
-    return timed ? hos_cond_wait_until(&kwake, &klock, ts) : pthread_cond_wait(&kwake, &klock);
+    return hos_cond_wait(self ? &self->wake : &kother, &klock, timed ? ts : NULL);
+}
+
+static void kwake_up(KThread *t) { hos_cond_signal(&t->wake); }
+
+/* wake the threads in WaitSynchronization on obj (a KEvent, or a KThread) */
+static void sync_wake(const void *obj) {
+    for (int i = 0; i < nthreads; i++) {
+        KThread *t = threads[i];
+        if (t->wait != W_SYNC) continue;
+        for (int k = 0; k < t->nsync; k++) {
+            const int s = slot_of(t->sync[k]);
+            if (s >= 0 && handles[s].obj == obj) { kwake_up(t); break; }
+        }
+    }
+    hos_cond_broadcast(&kother);
 }
 
 static KThread *best_waiter(int kind, uint64_t addr) {   /* highest priority (lowest number), then the earliest */
@@ -145,7 +166,7 @@ static void mutex_release(uint64_t addr) {
     next->wait = W_NONE;
     __atomic_store_n((uint32_t *)GP(addr), next->handle | (has_waiter(W_MUTEX, addr) ? MUTEX_WAITERS : 0),
                      __ATOMIC_RELEASE);
-    pthread_cond_broadcast(&kwake);
+    kwake_up(next);
 }
 
 /* take the mutex at addr for t, or queue t for it (t then waits until it is handed over) */
@@ -180,10 +201,10 @@ static void *thread_main(void *p) {
     if (hos_trace) hos_log("thread %#x: start at %#llx", t->handle, (unsigned long long)t->entry);
     f(c);
     hos_log("thread %#x: its entry returned", t->handle);
-    pthread_mutex_lock(&klock);
+    hos_lock(&klock);
     t->exited = 1;
-    pthread_cond_broadcast(&kwake);
-    pthread_mutex_unlock(&klock);
+    sync_wake(t);
+    hos_unlock(&klock);
     return NULL;
 }
 
@@ -197,6 +218,7 @@ static void thread_place(KThread *t) {
 /* core: CreateThread's ideal core, already checked (IDEAL_CORE_USE_PROCESS or one of the process's cores) */
 static KThread *thread_new(uint64_t entry, uint64_t arg, uint64_t stack_top, int priority, int core) {
     KThread *t = calloc(1, sizeof *t);
+    hos_cond_init(&t->wake);
     t->entry = entry, t->arg = arg, t->stack_top = stack_top, t->priority = priority;
     t->ideal_core = t->core = core == IDEAL_CORE_USE_PROCESS ? hos_main_core : core;
     t->affinity = 1ULL << t->ideal_core;
@@ -205,10 +227,10 @@ static KThread *thread_new(uint64_t entry, uint64_t arg, uint64_t stack_top, int
     G32(t->tlr + 0x110) = t->handle;
     t->ctx.tpidrro_el0 = t->tlr;
     t->ctx.thread = t;
-    pthread_mutex_lock(&klock);
+    hos_lock(&klock);
     if (nthreads == MAX_THREADS) hos_fatal(NULL, "too many threads");
     threads[nthreads++] = t;
-    pthread_mutex_unlock(&klock);
+    hos_unlock(&klock);
     return t;
 }
 
@@ -236,13 +258,13 @@ uint32_t hos_kernel_event_new(uint32_t *readable) {
 }
 
 void hos_kernel_event_signal(uint32_t handle) {
-    pthread_mutex_lock(&klock);
+    hos_lock(&klock);
     const int i = slot_of(handle);
     if (i >= 0 && handles[i].kind == H_EVENT) {
         ((KEvent *)handles[i].obj)->signaled = 1;
-        pthread_cond_broadcast(&kwake);
+        sync_wake(handles[i].obj);
     }
-    pthread_mutex_unlock(&klock);
+    hos_unlock(&klock);
 }
 
 /* ---- what every thread does, for a person debugging a stall (HOS_SAMPLE, the watchdog) */
@@ -308,10 +330,10 @@ static void thread_backtrace(KThread *t) {
 
 void hos_kernel_dump(const char *why) {
     KThread *list[MAX_THREADS];
-    pthread_mutex_lock(&klock);
+    hos_lock(&klock);
     const int n = nthreads;
     memcpy(list, threads, n * sizeof *list);
-    pthread_mutex_unlock(&klock);
+    hos_unlock(&klock);
     hos_log("threads (%s), %.1f s:", why, hos_now_ns() / 1e9);
     for (int i = 0; i < n; i++) {
         KThread *t = list[i];
@@ -373,11 +395,11 @@ int hos_kernel_svc(Ctx *A64_NOESC c, uint32_t imm) {
         return 1;
     }
     case 0x09: {   /* StartThread(handle) */
-        pthread_mutex_lock(&klock);
+        hos_lock(&klock);
         KThread *t = thread_of((uint32_t)c->x[0]);
         const int ok = t && !t->started;
         if (ok) t->started = 1;
-        pthread_mutex_unlock(&klock);
+        hos_unlock(&klock);
         if (!ok) { c->x[0] = KERN_INVALID_HANDLE; return 1; }
         pthread_attr_t a;
         pthread_attr_init(&a);
@@ -388,10 +410,9 @@ int hos_kernel_svc(Ctx *A64_NOESC c, uint32_t imm) {
         return 1;
     }
     case 0x0A:     /* ExitThread */
-        pthread_mutex_lock(&klock);
-        if (self) self->exited = 1;
-        pthread_cond_broadcast(&kwake);
-        pthread_mutex_unlock(&klock);
+        hos_lock(&klock);
+        if (self) self->exited = 1, sync_wake(self);
+        hos_unlock(&klock);
         if (self == threads[0]) hos_fatal(c, "ExitThread on the main thread");
         pthread_exit(NULL);
     case 0x0B: {   /* SleepThread(ns): 0, -1 and -2 are yields */
@@ -401,33 +422,33 @@ int hos_kernel_svc(Ctx *A64_NOESC c, uint32_t imm) {
         return 1;
     }
     case 0x0C: {   /* GetThreadPriority(-, handle) -> priority */
-        pthread_mutex_lock(&klock);
+        hos_lock(&klock);
         KThread *t = thread_of((uint32_t)c->x[1]);
         c->x[0] = t ? 0 : KERN_INVALID_HANDLE, c->x[1] = t ? (uint64_t)t->priority : 0;
-        pthread_mutex_unlock(&klock);
+        hos_unlock(&klock);
         return 1;
     }
     case 0x0D: {   /* SetThreadPriority(handle, priority) */
-        pthread_mutex_lock(&klock);
+        hos_lock(&klock);
         KThread *t = thread_of((uint32_t)c->x[0]);
         if (t) t->priority = (int)c->x[1];
-        pthread_mutex_unlock(&klock);
+        hos_unlock(&klock);
         c->x[0] = t ? 0 : KERN_INVALID_HANDLE;
         return 1;
     }
     case 0x0E: {   /* GetThreadCoreMask(-, handle) -> ideal core, affinity mask */
-        pthread_mutex_lock(&klock);
+        hos_lock(&klock);
         KThread *t = thread_of((uint32_t)c->x[2]);
         c->x[0] = t ? 0 : KERN_INVALID_HANDLE;
         c->x[1] = t ? (uint64_t)(uint32_t)t->ideal_core : 0, c->x[2] = t ? t->affinity : 0;
-        pthread_mutex_unlock(&klock);
+        hos_unlock(&klock);
         return 1;
     }
     case 0x0F: {   /* SetThreadCoreMask(handle, ideal core, affinity mask): the checks are the svc's */
         int ideal = (int32_t)c->x[1];
         uint64_t mask = c->x[2];
         uint32_t r = 0;
-        pthread_mutex_lock(&klock);
+        hos_lock(&klock);
         KThread *t = thread_of((uint32_t)c->x[0]);
         if (ideal == IDEAL_CORE_USE_PROCESS) ideal = hos_main_core, mask = 1ULL << ideal;
         if (!t) r = KERN_INVALID_HANDLE;
@@ -442,7 +463,7 @@ int hos_kernel_svc(Ctx *A64_NOESC c, uint32_t imm) {
             t->affinity = mask;
             thread_place(t);
         }
-        pthread_mutex_unlock(&klock);
+        hos_unlock(&klock);
         c->x[0] = r;
         return 1;
     }
@@ -455,21 +476,21 @@ int hos_kernel_svc(Ctx *A64_NOESC c, uint32_t imm) {
         return 1;
     }
     case 0x11: case 0x12: case 0x17: {   /* SignalEvent, ClearEvent, ResetSignal(handle) */
-        pthread_mutex_lock(&klock);
+        hos_lock(&klock);
         const int i = slot_of((uint32_t)c->x[0]);
         if (i >= 0 && handles[i].kind == H_EVENT) {
             ((KEvent *)handles[i].obj)->signaled = imm == 0x11;
-            pthread_cond_broadcast(&kwake);
+            if (imm == 0x11) sync_wake(handles[i].obj);
         }
-        pthread_mutex_unlock(&klock);
+        hos_unlock(&klock);
         c->x[0] = i >= 0 ? 0 : KERN_INVALID_HANDLE;
         return 1;
     }
     case 0x16: {   /* CloseHandle */
-        pthread_mutex_lock(&klock);
+        hos_lock(&klock);
         const int i = slot_of((uint32_t)c->x[0]);
         if (i >= 0 && handles[i].kind != H_THREAD) handles[i].kind = H_FREE;   /* (thread objects stay: they run) */
-        pthread_mutex_unlock(&klock);
+        hos_unlock(&klock);
         c->x[0] = 0;
         return 1;
     }
@@ -478,11 +499,11 @@ int hos_kernel_svc(Ctx *A64_NOESC c, uint32_t imm) {
         const int n = (int)c->x[2];
         struct timespec ts;
         const int timed = deadline_of((int64_t)c->x[3], &ts);
-        pthread_mutex_lock(&klock);
+        hos_lock(&klock);
         for (;;) {
             for (int k = 0; k < n; k++) {
                 const int i = slot_of(hs[k]);
-                if (i < 0) { pthread_mutex_unlock(&klock); c->x[0] = KERN_INVALID_HANDLE; return 1; }
+                if (i < 0) { hos_unlock(&klock); c->x[0] = KERN_INVALID_HANDLE; return 1; }
                 int ready = 0;
                 if (handles[i].kind == H_EVENT) {
                     KEvent *e = handles[i].obj;
@@ -490,56 +511,59 @@ int hos_kernel_svc(Ctx *A64_NOESC c, uint32_t imm) {
                 } else if (handles[i].kind == H_THREAD) {
                     ready = ((KThread *)handles[i].obj)->exited;
                 }
-                if (ready) { pthread_mutex_unlock(&klock); c->x[0] = 0, c->x[1] = (uint64_t)k; return 1; }
+                if (ready) { hos_unlock(&klock); c->x[0] = 0, c->x[1] = (uint64_t)k; return 1; }
             }
             if (self && self->cancel) {
                 self->cancel = 0;
-                pthread_mutex_unlock(&klock);
+                hos_unlock(&klock);
                 c->x[0] = KERN_CANCELLED;
                 return 1;
             }
-            if ((int64_t)c->x[3] == 0 || kwait(timed, &ts) == ETIMEDOUT) break;
+            if ((int64_t)c->x[3] == 0) break;
+            if (self) self->wait = W_SYNC, self->sync = hs, self->nsync = n;
+            const int r = kwait(timed, &ts);
+            if (self) self->wait = W_NONE;
+            if (r == ETIMEDOUT) break;
         }
-        pthread_mutex_unlock(&klock);
+        hos_unlock(&klock);
         log_long_wait(c, "WaitSynchronization timed out after", (int64_t)c->x[3]);
         c->x[0] = KERN_TIMED_OUT;
         return 1;
     }
     case 0x19: {   /* CancelSynchronization(thread) */
-        pthread_mutex_lock(&klock);
+        hos_lock(&klock);
         KThread *t = thread_of((uint32_t)c->x[0]);
-        if (t) t->cancel = 1;
-        pthread_cond_broadcast(&kwake);
-        pthread_mutex_unlock(&klock);
+        if (t) t->cancel = 1, kwake_up(t);
+        hos_unlock(&klock);
         c->x[0] = t ? 0 : KERN_INVALID_HANDLE;
         return 1;
     }
     case 0x1A: {   /* ArbitrateLock(owner handle, mutex, requester handle) */
         const uint64_t addr = c->x[1];
-        pthread_mutex_lock(&klock);
+        hos_lock(&klock);
         const uint32_t cur = __atomic_load_n((uint32_t *)GP(addr), __ATOMIC_ACQUIRE);
         if (cur != ((uint32_t)c->x[0] | MUTEX_WAITERS)) {   /* (released meanwhile: the caller tries again) */
-            pthread_mutex_unlock(&klock);
+            hos_unlock(&klock);
             c->x[0] = 0;
             return 1;
         }
         self->wait = W_MUTEX, self->wait_addr = addr, self->woken = 0, self->seq = ++wait_seq;
         while (!self->woken) kwait(0, NULL);
-        pthread_mutex_unlock(&klock);
+        hos_unlock(&klock);
         c->x[0] = 0;
         return 1;
     }
     case 0x1B:     /* ArbitrateUnlock(mutex) */
-        pthread_mutex_lock(&klock);
+        hos_lock(&klock);
         mutex_release(c->x[0]);
-        pthread_mutex_unlock(&klock);
+        hos_unlock(&klock);
         c->x[0] = 0;
         return 1;
     case 0x1C: {   /* WaitProcessWideKeyAtomic(mutex, key, handle, timeout) */
         const uint64_t mutex = c->x[0], key = c->x[1];
         struct timespec ts;
         const int timed = deadline_of((int64_t)c->x[3], &ts);
-        pthread_mutex_lock(&klock);
+        hos_lock(&klock);
         /* the has-waiter flag before the mutex goes, as the kernel orders them: the SDK's Signal skips the SVC while
            the flag is 0, so a thread that took the mutex in between and signalled would be lost (a semaphore's
            waiter slept on with a count of 1: the frame stall) */
@@ -556,7 +580,7 @@ int hos_kernel_svc(Ctx *A64_NOESC c, uint32_t imm) {
                 break;
             }
         self->wait = W_NONE;
-        pthread_mutex_unlock(&klock);
+        hos_unlock(&klock);
         if (r == KERN_TIMED_OUT) log_long_wait(c, "WaitProcessWideKeyAtomic timed out after", (int64_t)c->x[3]);
         c->x[0] = r;
         return 1;
@@ -564,26 +588,26 @@ int hos_kernel_svc(Ctx *A64_NOESC c, uint32_t imm) {
     case 0x1D: {   /* SignalProcessWideKey(key, count): -1 all */
         const uint64_t key = c->x[0];
         int n = (int32_t)c->x[1];
-        pthread_mutex_lock(&klock);
+        hos_lock(&klock);
         while (n != 0) {
             KThread *t = best_waiter(W_CONDVAR, key);
             if (!t) break;
             if (mutex_take_or_queue(t, t->wait_addr)) {   /* the mutex was free: it wakes owning it */
                 t->wait = W_NONE;
                 t->woken = 1;
+                kwake_up(t);
             }
             if (n > 0) n--;
         }
         if (!has_waiter(W_CONDVAR, key)) __atomic_store_n((uint32_t *)GP(key), 0, __ATOMIC_RELEASE);
-        pthread_cond_broadcast(&kwake);
-        pthread_mutex_unlock(&klock);
+        hos_unlock(&klock);
         c->x[0] = 0;
         return 1;
     }
     case 0x25: {   /* GetThreadId(-, handle) -> id */
-        pthread_mutex_lock(&klock);
+        hos_lock(&klock);
         KThread *t = thread_of((uint32_t)c->x[1]);
-        pthread_mutex_unlock(&klock);
+        hos_unlock(&klock);
         c->x[0] = t ? 0 : KERN_INVALID_HANDLE, c->x[1] = t ? t->handle : 0;
         return 1;
     }
@@ -595,17 +619,17 @@ int hos_kernel_svc(Ctx *A64_NOESC c, uint32_t imm) {
         int32_t *word = GP(addr);
         struct timespec ts;
         const int timed = deadline_of((int64_t)c->x[3], &ts);
-        pthread_mutex_lock(&klock);
+        hos_lock(&klock);
         /* the check and the decrement are one atomic step, as the kernel's (guest threads change the word with their
            own atomics, outside klock) */
         int32_t cur = __atomic_load_n(word, __ATOMIC_ACQUIRE);
         for (;;) {
             const int waits = type == 2 ? cur == value : cur < value;
-            if (!waits) { pthread_mutex_unlock(&klock); c->x[0] = KERN_INVALID_STATE; return 1; }
+            if (!waits) { hos_unlock(&klock); c->x[0] = KERN_INVALID_STATE; return 1; }
             if (type != 1 || __atomic_compare_exchange_n(word, &cur, cur - 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
                 break;
         }
-        if ((int64_t)c->x[3] == 0) { pthread_mutex_unlock(&klock); c->x[0] = KERN_TIMED_OUT; return 1; }
+        if ((int64_t)c->x[3] == 0) { hos_unlock(&klock); c->x[0] = KERN_TIMED_OUT; return 1; }
         self->wait = W_ARBITER, self->wait_addr = addr, self->woken = 0, self->seq = ++wait_seq;
         uint32_t r = 0;
         while (!self->woken) {
@@ -613,7 +637,7 @@ int hos_kernel_svc(Ctx *A64_NOESC c, uint32_t imm) {
             if (kwait(timed, &ts) == ETIMEDOUT && !self->woken) { r = KERN_TIMED_OUT; break; }
         }
         self->wait = W_NONE;
-        pthread_mutex_unlock(&klock);
+        hos_unlock(&klock);
         if (r == KERN_TIMED_OUT) log_long_wait(c, "WaitForAddress timed out after", (int64_t)c->x[3]);
         c->x[0] = r;
         return 1;
@@ -625,7 +649,7 @@ int hos_kernel_svc(Ctx *A64_NOESC c, uint32_t imm) {
         const int32_t value = (int32_t)c->x[2];
         int count = (int32_t)c->x[3];
         int32_t *word = GP(addr);
-        pthread_mutex_lock(&klock);
+        hos_lock(&klock);
         if (type) {
             int32_t next = value + 1;
             if (type == 2) {   /* by how many wait (the kernel's rule as Atmosphère's KAddressArbiter has it; to check
@@ -640,7 +664,7 @@ int hos_kernel_svc(Ctx *A64_NOESC c, uint32_t imm) {
                thread's atomic change of the word made between them */
             int32_t cur = value;
             if (!__atomic_compare_exchange_n(word, &cur, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                pthread_mutex_unlock(&klock);
+                hos_unlock(&klock);
                 c->x[0] = KERN_INVALID_STATE;
                 return 1;
             }
@@ -649,10 +673,10 @@ int hos_kernel_svc(Ctx *A64_NOESC c, uint32_t imm) {
             KThread *t = best_waiter(W_ARBITER, addr);
             if (!t) break;
             t->woken = 1;
+            kwake_up(t);
             if (count > 0) count--;
         }
-        pthread_cond_broadcast(&kwake);
-        pthread_mutex_unlock(&klock);
+        hos_unlock(&klock);
         c->x[0] = 0;
         return 1;
     }
@@ -682,11 +706,11 @@ static int prof_cmp(const void *x, const void *y) {
 }
 
 static KThread *thread_named(const char *want) {
-    pthread_mutex_lock(&klock);
+    hos_lock(&klock);
     const int n = nthreads;
     KThread *list[MAX_THREADS];
     memcpy(list, threads, n * sizeof *list);
-    pthread_mutex_unlock(&klock);
+    hos_unlock(&klock);
     for (int i = 0; i < n; i++) {
         char name[40];
         if (list[i]->started && !list[i]->exited && !strcmp(thread_name(list[i], name, sizeof name), want)) return list[i];

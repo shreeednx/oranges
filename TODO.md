@@ -706,8 +706,23 @@ The differences live in `host/hos_port.h` / `hos_port.c`:
   - Every tool opened a console window under the GUI's pythonw: they get a hidden console (`NO_WINDOW`), and the lift
     runs on `python.exe`. Checked with pythonw and no console: no window over a whole build
   - The link's command was too long for Windows in a deep folder: the objects go in a response file
+- [x] The frame rate on Windows (2026-11-29: a player's run was 24 fps at the airport, 17-18 later, on a 9800X3D and an
+      RTX 5080 with every thread idle):
+  - The kernel had one condition variable that every state change broadcast, and winpthreads made each of those wakes
+    of ~55 threads several system calls. Each thread waits on its own now, and only the threads a change concerns are
+    woken (`hos_kernel.c`, also on Linux), on `HosLock` / `HosCond` (`hos_port.h`: SRW lock and CONDITION_VARIABLE on
+    Windows). 23-25 fps became 30.0 at the airport
+  - Each Vulkan memory pool import took ~8 ms (Linux ~0.1): two driver calls, 4 ms each whatever the size, gone once
+    the guest window is many 64 MB reservations instead of one (`VM_BLOCK`; presumably a VirtualQuery walking the 3 GB
+    heap): ~0.2 ms now
+  - Checked: 530 s in a window with sound, from a new game onto the island (~2,700 draws a frame, 16 ms of back-end
+    work), 30.0 fps but for 29.1 and 29.8 over two loads; 21 headless runs of 40 s, 3 at a time, no stall or crash
+  - Show FPS (the F1 menu's Graphics tab, `HOS_SHOW_FPS`): the frame rate in the picture's corner, screenshots included
+- [ ] The kernel's new waits on Linux: not built or run there yet (frames, and many runs at once, as under "Done: the
+      intermittent frame stall")
 - [ ] FFmpeg for a build made only on Windows (prebuilt DLLs, or building it in an MSYS2 shell): without it the movies
-      are skipped. Check that the port gets past the opening movie without FFmpeg
+      are skipped. (The port gets past the opening movie without
+      FFmpeg, onto the island: 2026-11-29)
 - [ ] A fresh Windows fails the downloads with `CERTIFICATE_VERIFY_FAILED` (seen from GitHub's asset server: Python
       doesn't make Windows fetch a missing root). The README has the `curl.exe` workaround; the downloaders could fall
       back to `curl.exe` (the SHA-256s are checked either way)

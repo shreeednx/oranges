@@ -62,6 +62,9 @@ static const struct {
     [HOS_SET_SHARPNESS] = {TAB_GRAPHICS, "fsr_sharpness", "Sharpness",
                            "How much FSR 1 sharpens the upscaled picture (its RCAS pass). Off: not at all.", 0, 100,
                            10, 80, "Off", "%", NULL, NULL},
+    [HOS_SET_SHOW_FPS] = {TAB_GRAPHICS, "show_fps", "Show FPS",
+                          "On: the frames shown per second, in the picture's top left corner (the game runs at 30).",
+                          0, 1, 1, 0, NULL, NULL, NULL, "HOS_SHOW_FPS"},
     [HOS_SET_DEAD_ZONE] = {TAB_CONTROLS, "stick_dead_zone", "Stick dead zone",
                            "How far a gamepad's stick moves before the game sees it. Raise it if the player walks by "
                            "itself; lower it for finer steps.", 0, 30, 5, 10, NULL, "%", NULL, NULL},

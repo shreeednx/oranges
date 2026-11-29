@@ -98,21 +98,25 @@ void hos_sleep_ns(int64_t ns) {
     else Sleep((DWORD)((ns + 999999) / 1000000));
 }
 
-void hos_cond_init_monotonic(pthread_cond_t *cv) { pthread_cond_init(cv, NULL); }
+_Static_assert(sizeof(HosLock) == sizeof(SRWLOCK) && sizeof(HosCond) == sizeof(CONDITION_VARIABLE), "HosLock, HosCond");
+void hos_lock(HosLock *l) { AcquireSRWLockExclusive((SRWLOCK *)l); }
+void hos_unlock(HosLock *l) { ReleaseSRWLockExclusive((SRWLOCK *)l); }
+void hos_cond_init(HosCond *cv) { InitializeConditionVariable((CONDITION_VARIABLE *)cv); }
+void hos_cond_signal(HosCond *cv) { WakeConditionVariable((CONDITION_VARIABLE *)cv); }
+void hos_cond_broadcast(HosCond *cv) { WakeAllConditionVariable((CONDITION_VARIABLE *)cv); }
 
-/* winpthreads takes a deadline as wall-clock time and waits whole milliseconds: the time left, as a wall-clock
-   deadline; a wait that ends before the monotonic deadline is a spurious wakeup (the callers wait again) */
-int hos_cond_wait_until(pthread_cond_t *cv, pthread_mutex_t *m, const struct timespec *deadline) {
-    const int64_t left = ((int64_t)deadline->tv_sec * 1000000000 + deadline->tv_nsec) - mono_ns();
-    if (left <= 0) return ETIMEDOUT;
-    struct timespec until;
-    clock_gettime(CLOCK_REALTIME, &until);
-    const int64_t ns = until.tv_nsec + left % 1000000000 + 999999;   /* (rounded up to the next millisecond) */
-    until.tv_sec += left / 1000000000 + ns / 1000000000;
-    until.tv_nsec = ns % 1000000000;
-    const int r = pthread_cond_timedwait(cv, m, &until);
-    if (r == ETIMEDOUT && mono_ns() < (int64_t)deadline->tv_sec * 1000000000 + deadline->tv_nsec) return 0;
-    return r;
+/* (a timeout is whole milliseconds, rounded up; a wait that ends before the deadline is a spurious wakeup) */
+int hos_cond_wait(HosCond *cv, HosLock *l, const struct timespec *deadline) {
+    DWORD ms = INFINITE;
+    int64_t end = 0;
+    if (deadline) {
+        end = (int64_t)deadline->tv_sec * 1000000000 + deadline->tv_nsec;
+        const int64_t left = end - mono_ns();
+        if (left <= 0) return ETIMEDOUT;
+        ms = left / 1000000 >= 0x7FFFFFFF ? 0x7FFFFFFF : (DWORD)((left + 999999) / 1000000);
+    }
+    if (SleepConditionVariableSRW((CONDITION_VARIABLE *)cv, (SRWLOCK *)l, ms, 0)) return 0;
+    return deadline && mono_ns() >= end ? ETIMEDOUT : 0;
 }
 
 struct tm *hos_localtime(time_t t, struct tm *out, int32_t *gmtoff, char zone[8]) {
@@ -133,14 +137,48 @@ time_t hos_timegm(struct tm *t) { return _mkgmtime(t); }
 
 int hos_thread_id(void) { return (int)GetCurrentThreadId(); }
 
-void *hos_vm_reserve(void *at, uint64_t size) {
-    void *p = VirtualAlloc(at, size, MEM_RESERVE, PAGE_NOACCESS);
-    if (p && p != at) VirtualFree(p, 0, MEM_RELEASE), p = NULL;
-    return p;
+/* The window is many adjacent reservations, not one: VirtualQuery counts the pages from an address to the first that
+   differs, within its reservation, and the GPU driver asks for every piece of host memory it imports (a Vulkan import
+   took 4 ms a call, whatever its size, with the game's 3 GB heap in one). Allocation calls stay within one each. */
+#define VM_BLOCK (64ULL << 20)
+
+static uint64_t vm_piece(uint64_t at, uint64_t end) {   /* (the bytes from at to its block's end, or to end) */
+    const uint64_t n = VM_BLOCK - at % VM_BLOCK;
+    return n < end - at ? n : end - at;
 }
 
-int hos_vm_commit(void *p, uint64_t size) { return VirtualAlloc(p, size, MEM_COMMIT, PAGE_READWRITE) ? 0 : -1; }
-void hos_vm_decommit(void *p, uint64_t size) { VirtualFree(p, size, MEM_DECOMMIT); }
+void *hos_vm_reserve(void *at, uint64_t size) {
+    const uint64_t base = (uint64_t)at, end = base + size;
+    for (uint64_t p = base, n; p < end; p += n) {
+        n = vm_piece(p, end);
+        void *got = VirtualAlloc((void *)p, n, MEM_RESERVE, PAGE_NOACCESS);
+        if (got == (void *)p) continue;
+        if (got) VirtualFree(got, 0, MEM_RELEASE);
+        for (uint64_t q = base, m; q < p; q += m) {
+            m = vm_piece(q, end);
+            VirtualFree((void *)q, 0, MEM_RELEASE);
+        }
+        return NULL;
+    }
+    return at;
+}
+
+int hos_vm_commit(void *p, uint64_t size) {
+    const uint64_t end = (uint64_t)p + size;
+    for (uint64_t q = (uint64_t)p, n; q < end; q += n) {
+        n = vm_piece(q, end);
+        if (!VirtualAlloc((void *)q, n, MEM_COMMIT, PAGE_READWRITE)) return -1;
+    }
+    return 0;
+}
+
+void hos_vm_decommit(void *p, uint64_t size) {
+    const uint64_t end = (uint64_t)p + size;
+    for (uint64_t q = (uint64_t)p, n; q < end; q += n) {
+        n = vm_piece(q, end);
+        VirtualFree((void *)q, n, MEM_DECOMMIT);
+    }
+}
 int hos_vm_resident(void *p, uint64_t size, unsigned char *pages) { (void)p, (void)size, (void)pages; return -1; }
 
 int hos_exe_path(char *out, size_t cap) {
@@ -246,16 +284,19 @@ void hos_sleep_ns(int64_t ns) {
     while (nanosleep(&ts, &ts) && errno == EINTR) {}
 }
 
-void hos_cond_init_monotonic(pthread_cond_t *cv) {
+void hos_lock(HosLock *l) { pthread_mutex_lock(&l->m); }
+void hos_unlock(HosLock *l) { pthread_mutex_unlock(&l->m); }
+void hos_cond_init(HosCond *cv) {
     pthread_condattr_t a;
     pthread_condattr_init(&a);
     pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-    pthread_cond_init(cv, &a);
+    pthread_cond_init(&cv->c, &a);
     pthread_condattr_destroy(&a);
 }
-
-int hos_cond_wait_until(pthread_cond_t *cv, pthread_mutex_t *m, const struct timespec *deadline) {
-    return pthread_cond_timedwait(cv, m, deadline);
+void hos_cond_signal(HosCond *cv) { pthread_cond_signal(&cv->c); }
+void hos_cond_broadcast(HosCond *cv) { pthread_cond_broadcast(&cv->c); }
+int hos_cond_wait(HosCond *cv, HosLock *l, const struct timespec *deadline) {
+    return deadline ? pthread_cond_timedwait(&cv->c, &l->m, deadline) : pthread_cond_wait(&cv->c, &l->m);
 }
 
 struct tm *hos_localtime(time_t t, struct tm *out, int32_t *gmtoff, char zone[8]) {

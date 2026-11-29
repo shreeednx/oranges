@@ -1,7 +1,8 @@
 // The settings menu over the game's picture (host/hos_menu.c is its model and input; this draws it). While it is
 // open, each present composes the window texture's picture (its crop) and the menu into a canvas of the same size,
 // and the canvas is what the window and the screenshots get (so HOS_CONTROL's SHOT shows the menu, headless too).
-// Closed, it costs nothing: the picture goes out as before.
+// Closed, it costs nothing: the picture goes out as before. The frame rate (the Show FPS setting) is drawn the same
+// way, with the menu or without it.
 // Dear ImGui (third_party/imgui) draws it, with its draw lists only (no ImGui widgets, input or windows): the menu's
 // own layout, in points of a 1280x720 screen scaled to the canvas, in the colours of Longshot's Modern dark menu theme
 // (gpu/vk/vk_ui.h there). The font is the host's (the shared fonts' list in nn_system.c). Where each row, cell, tab
@@ -304,6 +305,28 @@ void draw_menu(Draw& c, const HosMenuView& v) {
     }
 }
 
+// the frames presented per second, over the last half second or more; call it once a present
+float frame_rate() {
+    static int64_t since = 0, last = 0;
+    static int frames = 0;
+    static float fps = 0;
+    const int64_t now = hos_now_ns();
+    if (!since || now - last > 2'000'000'000) since = now, frames = 0, fps = 0;   // (the first, or after a long stop)
+    else frames++;
+    last = now;
+    if (now - since >= 500'000'000) fps = (float)(frames * 1e9 / (now - since)), since = now, frames = 0;
+    return fps;
+}
+
+void draw_fps(Draw& c, float fps) {
+    char t[32];
+    if (fps > 0) snprintf(t, sizeof t, "%.1f FPS", fps);
+    else snprintf(t, sizeof t, "- FPS");
+    const float x = 12 - c.ox / c.s, y = 10;   // (the canvas's own corner)
+    c.rect(x, y, x + 20 + c.width(bold, 16, t), y + 28, rgba(8, 9, 13, 190), 5);
+    c.text(bold, 16, x + 10, y + 14, kInkBright, t);
+}
+
 uint8_t to_linear(uint8_t c) {
     static uint8_t lut[256];
     static bool made = false;
@@ -323,7 +346,9 @@ uint8_t to_linear(uint8_t c) {
 bool menu_compose(VkImage* image, VkFormat* format, uint32_t* w, uint32_t* h, const int** crop) {
     HosMenuView v;
     hos_menu_view(&v);
-    if (!v.open) return false;
+    const float fps = frame_rate();
+    const bool show_fps = hos_setting(HOS_SET_SHOW_FPS) != 0;
+    if (!v.open && !show_fps) return false;
     const int* cr = *crop;
     const int32_t sx = cr ? cr[0] : 0, sy = cr ? cr[1] : 0;
     const uint32_t cw = cr && cr[2] > 0 ? (uint32_t)cr[2] : *w, ch = cr && cr[3] > 0 ? (uint32_t)cr[3] : *h;
@@ -344,8 +369,11 @@ bool menu_compose(VkImage* image, VkFormat* format, uint32_t* w, uint32_t* h, co
     c.w = (float)cw, c.h = (float)ch;
     c.s = c.h / 720.0f;
     c.ox = (c.w - 1280.0f * c.s) / 2;
-    draw_menu(c, v);
-    hos_menu_hits(c.hits.data(), (int)c.hits.size());
+    if (v.open) {
+        draw_menu(c, v);
+        hos_menu_hits(c.hits.data(), (int)c.hits.size());
+    }
+    if (show_fps) draw_fps(c, fps);
     ImGui::Render();
     ImDrawData* dd = ImGui::GetDrawData();
     if (srgb)

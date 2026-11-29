@@ -488,7 +488,7 @@ void scale_picture(VkCommandBuffer cb, VkImage image, VkFormat format, uint32_t 
 }  // namespace
 
 void present_image(VkImage image, VkFormat format, uint32_t w, uint32_t h, const int crop[4]) {
-    menu_compose(&image, &format, &w, &h, &crop);   // (the settings menu, while it is open: the picture with it over)
+    menu_compose(&image, &format, &w, &h, &crop);   // (the settings menu, while it is open, and the frame rate: the picture with them over)
     maybe_screenshot(image, format, w, h, crop);
     if (!g.surface) return;
     const bool srgb = srgb_format(format);
