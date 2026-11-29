@@ -1,7 +1,12 @@
 """Static recompilation of the game to a native PC program."""
 
 import os
+import subprocess
 from pathlib import Path
+
+# (for subprocess: a console program started by one without a console, pythonw under the setup GUI, opens a console
+# window of its own; with this it gets a hidden one, which the programs it starts share)
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def tools_dir(name: str) -> Path:

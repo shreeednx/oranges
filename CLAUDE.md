@@ -42,7 +42,8 @@ WINEDEBUG=-all ORANGES_USER=Z:/abs/dir HOS_NO_WINDOW=1 wine work/build-windows/o
 .venv/bin/python -m oranges.wintools      # Windows' Python 3.14 + llvm-mingw's Windows release: ~/.local/opt/oranges-wintools
 #   (on Windows %LOCALAPPDATA%\oranges\wintools; under wine the build's default prefix is wine's
 #   %LOCALAPPDATA%\oranges\msys2-clang64, so the recipe below names ORANGES_MINGW_PREFIX)
-#   On Windows oranges finds wintools' llvm-mingw itself (oranges.mingw_dir; oranges.kit sets LONGSHOT_MINGW), and
+#   On Windows oranges finds wintools' llvm-mingw itself (oranges.mingw_dir; oranges.kit sets LONGSHOT_MINGW), before
+#   an LLVM on PATH, and
 #   oranges.mingw leaves FFmpeg out unless the prefix already holds one made on Linux
 #   the pipeline on them, under wine (LONGSHOT_MINGW: the kit's clang++ for a64emit.dll; Z: paths throughout):
 #   WINEDEBUG=-all LONGSHOT_MINGW='Z:\<home>\.local\opt\oranges-wintools\llvm-mingw' wine ~/.local/opt/oranges-wintools/python/python.exe -m oranges lift --write --work 'Z:\...\work\wine-lift' --exefs 'Z:\...\work\exefs'
@@ -78,6 +79,9 @@ also `work/gen/` (`code_NNN.c`, `a64_table.c`, `a64_hooks.c`, `a64_fpx.h`, `a64_
 builds `third_party/a64-kit/lift/liba64emit.so` with the system `clang++` (gitignored). `oranges build` caches objects
 in `work/build/obj` (one `.key` stamp beside each object) and runs as many compiles as fit in memory, about 2.5 GB each
 (`ORANGES_JOBS`, `ORANGES_MARCH` (default x86-64-v3) and `ORANGES_OPT` (default O1) override).
+On Windows "fit" also counts the memory still free to commit (a compile it runs out for crashes); a compile that
+runs out of memory or crashes is tried again with fewer at a time, and only fails the build alone. Subprocesses
+of the pipeline take `creationflags=NO_WINDOW` (oranges/__init__.py): the GUI's pythonw has no console to share.
 
 ## Layout
 

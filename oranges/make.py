@@ -165,6 +165,27 @@ def _gb(n: int) -> str:
     return "%.1f GB" % (n / 1e9)
 
 
+def console_python() -> str:
+    """this Python as a console program (the setup GUI runs pythonw, which has no console to hide: the programs it
+    starts would each open one)"""
+    exe = Path(sys.executable)
+    console = exe.with_name("python.exe")
+    return str(console) if exe.name.lower() == "pythonw.exe" and console.is_file() else str(exe)
+
+
+def run_lift(exefs: Path, folder: Path, say) -> None:
+    """`oranges lift --write` in a process of its own: here, 3 GB or more of what it took would stay taken while the
+    compiles run"""
+    from . import build
+    env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONUTF8="1")
+    r = build._run([console_python(), "-m", "oranges", "lift", "--write", "--work", str(folder.resolve()),
+                    "--exefs", str(exefs.resolve())], line=say, cwd=ROOT, env=env)
+    if r.returncode:
+        if "MemoryError" in r.stdout or r.returncode < 0 or r.returncode in build.KILLED_EXITS:
+            raise MemoryError()
+        raise RuntimeError("the lift failed (exit %d):\n%s" % (r.returncode, r.stdout[-4000:]))
+
+
 def make(nup_path: Path, folder: Path, rep: Reporter, jobs: int | None = None, clean: bool = False) -> Path:
     from . import build
     t_start = time.monotonic()
@@ -214,7 +235,6 @@ def make(nup_path: Path, folder: Path, rep: Reporter, jobs: int | None = None, c
     if lifted and any(gen.glob("code_*.c")):
         rep.say("lift: the C in %s is up to date" % gen)
     else:
-        from . import lift
         stamp.unlink(missing_ok=True)
         rep.progress("lift", 0, 1000)
 
@@ -225,7 +245,7 @@ def make(nup_path: Path, folder: Path, rep: Reporter, jobs: int | None = None, c
                     rep.progress("lift", int(share * 1000), 1000, item=prefix.rstrip(":"))
 
         try:
-            lift.run(exefs, folder, write=True, say=lift_say)
+            run_lift(exefs, folder, lift_say)
         except MemoryError as e:
             raise MakeError("memory", "The computer ran out of memory while translating the code (it needs about "
                                       "8 GB). Close other programs and try again.") from e
@@ -276,10 +296,12 @@ def make(nup_path: Path, folder: Path, rep: Reporter, jobs: int | None = None, c
 def _watch_stdin(rep: Reporter) -> None:
     """the end of stdin cancels the run (the GUI's cancel, or the GUI gone)"""
     from . import build
+    fd = sys.stdin.fileno()
 
     def run():
         try:
-            while sys.stdin.buffer.read1(4096):
+            # (os.read, not sys.stdin: Python's exit would find this thread holding its lock, and end in a fatal error)
+            while os.read(fd, 4096):
                 pass
         except (OSError, ValueError):
             pass

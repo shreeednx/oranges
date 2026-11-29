@@ -118,3 +118,21 @@ def test_object_keys_do_not_depend_on_where_folders_are(tmp_path, monkeypatch):
         keys.append(build._key(src, ["--sysroot=%s" % sysroot, "-I%s" % gen, "-O1"], gen))
     assert keys[0] == keys[1]
     assert build._key(src, ["-O2"], gen) != keys[0]
+
+
+def test_on_windows_llvm_mingw_comes_before_an_llvm_on_path(tmp_path, monkeypatch):
+    names = ("clang.exe", "clang++.exe") if os.name == "nt" else ("clang", "clang++")
+    for d in ("mingw/bin", "llvm"):
+        (tmp_path / d).mkdir(parents=True)
+        for n in names:
+            (tmp_path / d / n).write_bytes(b"")
+            (tmp_path / d / n).chmod(0o755)
+    monkeypatch.setenv("ORANGES_TARGET", "windows")
+    monkeypatch.setenv("ORANGES_MINGW", str(tmp_path / "mingw"))
+    monkeypatch.setenv("PATH", str(tmp_path / "llvm"))
+    monkeypatch.delenv("CC", raising=False)
+    monkeypatch.delenv("CXX", raising=False)
+    own = tmp_path / ("mingw/bin" if os.name == "nt" else "llvm")
+    assert Path(build._tool("clang")).parent == own and Path(build._tool("clang++")).parent == own
+    if os.name == "nt":
+        assert Path(build.cc()).parent == own and Path(build.cxx()).parent == own

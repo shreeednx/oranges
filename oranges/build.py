@@ -23,9 +23,10 @@ oranges.mingw` makes it), whose lib/pkgconfig files
 oranges.pkgconf reads (no pkg-config needed, and the prefix may have moved); else pkg-config: MSYS2's own on Windows,
 x86_64-w64-mingw32-pkg-config across. Without them it builds headless (the null back end). winpthreads and libc++
 are linked in statically, so the program needs only those libraries' DLLs beside it.
-Run on Windows itself, the target is windows, and clang, llvm-objdump and windres come from PATH or ORANGES_MINGW's
-bin: llvm-mingw's Windows release (`python -m oranges.wintools` fetches it, with a Python to run oranges on) or
-MSYS2's CLANG64 shell.
+Run on Windows itself, the target is windows, and clang, llvm-objdump and windres come from ORANGES_MINGW's bin:
+llvm-mingw's Windows release (`python -m oranges.wintools` fetches it, with a Python to run oranges on), never from an
+LLVM on PATH, whose clang builds for Visual Studio's libraries. Only without an llvm-mingw does PATH count (MSYS2's
+CLANG64 shell). CC and CXX name another compiler.
 """
 
 import functools
@@ -38,7 +39,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from . import kit, mingw_dir, pkgconf, tools_dir
+from . import NO_WINDOW, kit, mingw_dir, pkgconf, tools_dir
 
 import toolchain  # noqa: E402,I001  (the kit's)
 
@@ -51,6 +52,12 @@ TARGETS = ("linux", "windows")
 # (a compiler's exit when Windows ended it for want of memory: STATUS_NO_MEMORY, as an unsigned exit code; on Linux
 # the OOM killer's SIGKILL is a negative returncode)
 KILLED_EXITS = (0xC0000017,)
+# (what a compiler or linker says when it got no memory: Windows refuses allocations past its commit limit, where
+# Linux's OOM killer would act)
+MEMORY_ERRORS = ("out of memory", "bad_alloc", "Cannot allocate memory")
+# (a compiler that crashed: clang's driver's words for it, and the exit codes of an access violation and an abort)
+CRASH_ERRORS = ("frontend command failed due to signal", "PLEASE submit a bug report")
+CRASH_EXITS = (0xC0000005, 0xC0000409)
 MINGW_TRIPLE = "x86_64-w64-mingw32"
 MINGW_PREFIX = tools_dir("msys2-clang64")   # (python -m oranges.mingw's default)
 
@@ -69,10 +76,12 @@ def windows() -> bool:
 
 
 def _tool(name: str) -> str:
-    """a compiler: from PATH, and for the Windows build also from llvm-mingw's bin (oranges.mingw_dir)"""
-    path = shutil.which(name)
-    if not path and windows():
-        path = shutil.which(name, path=str(mingw_dir() / "bin"))
+    """a compiler: from PATH, and for the Windows build also from llvm-mingw's bin (oranges.mingw_dir), on Windows
+    from there first (its plain `clang` is also the name of an LLVM for Visual Studio's, which may be on PATH)"""
+    places = [os.environ.get("PATH")]
+    if windows():
+        places.insert(0 if os.name == "nt" else 1, str(mingw_dir() / "bin"))
+    path = next((p for p in (shutil.which(name, path=d) for d in places) if p), None)
     if not path:
         raise SystemExit("%s not found (set %s%s)" % (
             name, "CXX" if "++" in name else "CC", ", or ORANGES_MINGW to llvm-mingw's folder" if windows() else ""))
@@ -180,9 +189,10 @@ def _optional_library(name: str, _target: str) -> tuple[list[str], list[str]]:
             return [], []
         try:
             cflags = subprocess.run(cmd + ["--cflags"] + name.split(), capture_output=True, text=True,
-                                    check=True).stdout.split()
+                                    check=True,
+                                    creationflags=NO_WINDOW).stdout.split()
             libs = subprocess.run(cmd + ["--libs"] + name.split(), capture_output=True, text=True,
-                                  check=True).stdout.split()
+                                  check=True, creationflags=NO_WINDOW).stdout.split()
         except (OSError, subprocess.CalledProcessError):
             return [], []
     # (SDL3's -mwindows: link_flags chooses the subsystem, with or without SDL3)
@@ -328,15 +338,25 @@ def cancel() -> None:
             proc.kill()
 
 
-def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
-    """subprocess.run that cancel() can stop"""
+def _run(cmd: list[str], line=None, **kw) -> subprocess.CompletedProcess:
+    """subprocess.run that cancel() can stop, its output captured (no window opens for it); line: called with each
+    line of its output (stdout and stderr together) as it comes"""
     if _cancelled.is_set():
         raise Cancelled()
     with _running_lock:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kw)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if line else subprocess.PIPE,
+                                stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+                                creationflags=NO_WINDOW, **kw)
         _running.add(proc)
+    out, err = "", ""
     try:
-        out, err = proc.communicate()
+        if line:
+            for text in proc.stdout:
+                out += text
+                line(text.rstrip("\r\n"))
+            proc.wait()
+        else:
+            out, err = proc.communicate()
     finally:
         with _running_lock:
             _running.discard(proc)
@@ -351,6 +371,83 @@ class CompileError(RuntimeError):
     def __init__(self, message: str, killed: bool = False):
         super().__init__(message)
         self.killed = killed
+
+
+def _out_of_memory(r: subprocess.CompletedProcess) -> bool:
+    """whether a compiler or linker ended for want of memory, as far as it can be told"""
+    return bool(r.returncode) and (r.returncode < 0 or r.returncode in KILLED_EXITS
+                                   or any(t in r.stderr for t in MEMORY_ERRORS))
+
+
+def _crashed(r: subprocess.CompletedProcess) -> bool:
+    """whether a compiler crashed (perhaps for want of memory: not every refused allocation is reported as one)"""
+    return bool(r.returncode) and (_out_of_memory(r) or r.returncode in CRASH_EXITS
+                                   or any(t in r.stderr for t in CRASH_ERRORS))
+
+
+def _excerpt(text: str, limit: int = 4000) -> str:
+    """a compiler's message, the middle left out when it is long (a crash's reason comes first, before its stack)"""
+    if len(text) <= limit:
+        return text
+    return "%s\n[...]\n%s" % (text[:limit // 2], text[-(limit // 2):])
+
+
+def free_commit() -> int | None:
+    """Windows: the memory programs can still be given (RAM and page file), in bytes; None: not known, or not
+    Windows, which has no such limit by default"""
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    class MemoryStatus(ctypes.Structure):   # (MEMORYSTATUSEX)
+        _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+            (f, ctypes.c_ulonglong) for f in ("phys", "avail_phys", "page", "avail_page", "virt", "avail_virt",
+                                              "avail_ext")]
+    m = MemoryStatus()
+    m.length = ctypes.sizeof(m)
+    return m.avail_page if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)) else None
+
+
+def default_jobs() -> int:
+    """how many compiles run at once: 2.5 GB of the RAM for each (a 25 MB chunk peaks at 1.4 GB at -O1), and on
+    Windows no more than the memory left now holds, at 1.5 GB each with 2 GB kept free for everything else"""
+    jobs = toolchain.default_jobs(2.5)
+    free = free_commit()
+    return jobs if free is None else max(1, min(jobs, int((free / 2 ** 30 - 2) / 1.5)))
+
+
+class _Slots:
+    """how many compiles may run at once: fewer once one ran out of memory"""
+
+    def __init__(self, limit: int):
+        self.limit, self.running, self.stopped, self.cond = limit, 0, False, threading.Condition()
+
+    def take(self) -> int:
+        """waits for a slot; the limit then (1: nothing else runs beside it)"""
+        with self.cond:
+            self.cond.wait_for(lambda: self.stopped or self.running < self.limit)
+            if self.stopped:
+                raise Cancelled()
+            self.running += 1
+            return self.limit
+
+    def give(self) -> None:
+        with self.cond:
+            self.running -= 1
+            self.cond.notify_all()
+
+    def lower(self, limit: int) -> bool:
+        """at most limit from now on; whether that is fewer than before"""
+        with self.cond:
+            lowered = limit < self.limit
+            self.limit = min(self.limit, limit)
+            return lowered
+
+    def stop(self) -> None:
+        """no compile starts any more"""
+        with self.cond:
+            self.stopped = True
+            self.cond.notify_all()
 
 
 def build(work: str | os.PathLike, jobs: int | None = None, say=print, target_name: str | None = None,
@@ -370,22 +467,36 @@ def build(work: str | os.PathLike, jobs: int | None = None, say=print, target_na
         key = _key(src, flags, gen)
         if not (obj.exists() and stamp.exists() and stamp.read_text() == key):
             todo.append((src, flags, obj, stamp, key))
-    # (2.5 GB a compile: a 25 MB chunk peaks at 1.4 GB at -O1)
-    jobs = jobs or int(os.environ.get("ORANGES_JOBS", 0)) or toolchain.default_jobs(2.5)
+    jobs = jobs or int(os.environ.get("ORANGES_JOBS", 0)) or default_jobs()
     # biggest first: the long compiles start early instead of finishing last
     todo.sort(key=lambda t: -t[0].stat().st_size)
     say("compile: %d of %d objects, %d at a time" % (len(todo), len(objs), jobs))
     compiler, compiler_cxx = cc(), cxx()
     t0 = time.monotonic()
+    slots = _Slots(jobs)
 
     def compile_one(item):
         src, flags, obj, stamp, key = item
-        start = time.monotonic()
         tmp = obj.with_suffix(".o.tmp")
-        r = _run([compiler_cxx if src.suffix == ".cpp" else compiler, "-c", str(src), "-o", str(tmp)] + flags)
+        # (-fno-crash-diagnostics: no preprocessed copy of the lifted C in the temp folder when clang crashes)
+        cmd = [compiler_cxx if src.suffix == ".cpp" else compiler, "-c", str(src), "-o", str(tmp),
+               "-fno-crash-diagnostics"] + flags
+        while True:
+            limit = slots.take()
+            start = time.monotonic()
+            try:
+                r = _run(cmd)
+                # (one that ran out of memory among others gets another go, with fewer beside it, alone at the last)
+                again = limit > 1 and _crashed(r)
+                if again and slots.lower(limit // 2):
+                    say("  %s ran out of memory or crashed: %d compiles at a time from here" % (src.name, limit // 2))
+            finally:
+                slots.give()
+            if not again:
+                break
         if r.returncode:
-            raise CompileError("%s failed (exit %d):\n%s" % (src.name, r.returncode, r.stderr[-4000:]),
-                               killed=r.returncode < 0 or r.returncode in KILLED_EXITS)
+            raise CompileError("%s failed (exit %d):\n%s" % (src.name, r.returncode, _excerpt(r.stderr)),
+                               killed=_out_of_memory(r))
         os.replace(tmp, obj)
         stamp.write_text(key)
         return src.name, time.monotonic() - start, src.stat().st_size
@@ -405,6 +516,7 @@ def build(work: str | os.PathLike, jobs: int | None = None, say=print, target_na
                 if progress:
                     progress(done, len(todo), name, done_bytes, total_bytes)
         except BaseException:   # (the first failure ends the build: the queued compiles don't start)
+            slots.stop()
             for fut in futures:
                 fut.cancel()
             raise
@@ -414,7 +526,8 @@ def build(work: str | os.PathLike, jobs: int | None = None, say=print, target_na
         windres = _tool(MINGW_TRIPLE + "-windres" if _cross() else "windres")
         env = dict(os.environ, PATH=os.path.dirname(windres) + os.pathsep + os.environ.get("PATH", ""))
         r = subprocess.run([windres, str(HOST / "win" / "oranges.rc"), "-O", "coff", "-o", str(res)],
-                           capture_output=True, text=True, cwd=HOST / "win", env=env)   # (llvm-rc beside it)
+                           capture_output=True, text=True, cwd=HOST / "win", env=env,   # (llvm-rc beside it)
+                           creationflags=NO_WINDOW)
         if r.returncode:
             raise RuntimeError("oranges.rc failed:\n%s" % r.stderr[-4000:])
         objs.append(res)
@@ -423,10 +536,14 @@ def build(work: str | os.PathLike, jobs: int | None = None, say=print, target_na
     t1 = time.monotonic()
     libs = host_libraries()[1] + link_flags() + target_link_flags()
     linker = compiler_cxx if any(o.name.startswith(("eden.", "vk.")) for o in objs) else compiler
-    r = _run([linker, "-fuse-ld=lld", "-o", str(exe)] + [str(o) for o in objs] + libs)
+    # (the objects in a response file: their paths can be longer than the 32767 characters of a Windows command line.
+    # Forward slashes: a backslash there is read in more than one way)
+    rsp = obj_dir / "objects.rsp"
+    rsp.write_text("".join('"%s"\n' % o.as_posix() for o in objs), encoding="utf-8", newline="\n")
+    r = _run([linker, "-fuse-ld=lld", "-o", str(exe), "@" + str(rsp)] + libs)
     if r.returncode:
-        raise CompileError("link failed (exit %d):\n%s" % (r.returncode, r.stderr[-6000:]),
-                           killed=r.returncode < 0 or r.returncode in KILLED_EXITS)
+        raise CompileError("link failed (exit %d):\n%s" % (r.returncode, _excerpt(r.stderr, 6000)),
+                           killed=_out_of_memory(r))
     say("linked %.0f MB in %.0f s" % (exe.stat().st_size / 1e6, time.monotonic() - t1))
     if windows():
         copied = bundle_dlls(exe)
@@ -456,8 +573,8 @@ DLL_LICENSES = {"sdl3.dll": "SDL3", "libopus-0.dll": "opus", "libiconv-2.dll": "
 
 def _imports(path: Path) -> list[str]:
     """the DLLs a PE file imports"""
-    r = subprocess.run([shutil.which("llvm-objdump") or _tool("llvm-objdump"), "-p", str(path)], capture_output=True,
-                       text=True)
+    r = subprocess.run([_tool("llvm-objdump"), "-p", str(path)], capture_output=True, text=True,
+                       creationflags=NO_WINDOW)
     return [line.split(":", 1)[1].strip() for line in r.stdout.splitlines() if "DLL Name:" in line]
 
 

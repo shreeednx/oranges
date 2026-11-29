@@ -158,6 +158,10 @@ def windows(dest: Path, version: str, wintools: Path, prefix: Path, say=print) -
             raise SystemExit("%s missing: run `python -m oranges.wintools` and `python -m oranges.mingw` first" % need)
     os.environ["ORANGES_TARGET"] = "windows"
     os.environ["ORANGES_PREFIX"] = str(prefix)
+    if os.name == "nt":   # (the toolchain the release ships, whatever else is installed or set)
+        os.environ["ORANGES_MINGW"] = str(wintools / "llvm-mingw")
+        for name in ("CC", "CXX"):
+            os.environ.pop(name, None)
     from . import build
     copy_tree(dest, version)
     lift = dest / "src" / "third_party" / "a64-kit" / "lift"

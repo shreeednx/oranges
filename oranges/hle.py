@@ -18,7 +18,7 @@ import struct
 import subprocess
 from pathlib import Path
 
-from . import kit
+from . import NO_WINDOW, kit
 
 import toolchain  # noqa: E402,I001  (the kit's)
 
@@ -84,7 +84,8 @@ def hle_set(modules, host: Path = HOST) -> tuple[set[str], set[str], list[str]]:
 def demangle(syms: list[str]) -> dict[str, str]:
     tool = toolchain.find("llvm-cxxfilt")
     try:
-        out = subprocess.run([tool], input="\n".join(syms), capture_output=True, text=True).stdout.splitlines()
+        out = subprocess.run([tool], input="\n".join(syms), capture_output=True, text=True,
+                             creationflags=NO_WINDOW).stdout.splitlines()
         return dict(zip(syms, out, strict=True)) if len(out) == len(syms) else {s: s for s in syms}
     except (OSError, ValueError):
         return {s: s for s in syms}
