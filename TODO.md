@@ -607,13 +607,11 @@ Before the numbered tasks: each is small and a player meets it.
       on-screen keyboard and used in the dialogue after it, 29.9 fps up to the flight's announcement
 - [ ] Left over: the island name (the campfire party, far into the prologue) not entered again since that change, nor
       physical typing tried by hand in the window
-- [ ] **`oranges make --progress json` (the GUI's build) ends with a Python fatal error after the link.** The build
-      succeeds (`done: ... (431 s)`, the port runs), then at exit: `Fatal Python error: _enter_buffered_busy: could not
-      acquire lock for <_io.BufferedReader name='<stdin>'> at interpreter shutdown, possibly due to daemon threads`.
-      The cause: `make.py` `_watch_stdin`'s daemon thread is blocked in `sys.stdin.buffer.read1()` and holds the
-      BufferedReader's lock while the interpreter shuts down. Fix: read the raw descriptor (`os.read(0, 4096)`, no
-      buffer and no lock), or leave `main` with `os._exit` once the log is flushed. Check that the exit status is still
-      0, that the GUI shows the build as done, and that Cancel still works (Linux, and Windows under wine)
+- [x] **`oranges make --progress json` (the GUI's build) ended with a Python fatal error after the link**
+      (2026-11-29): `_watch_stdin`'s daemon thread held `sys.stdin`'s lock while the interpreter shut down. It reads
+      the raw descriptor now (`os.read`). Checked on Windows: exit status 0 after a build, and a test keeps stdin open
+      over a run's end (`test_make_exits_cleanly_with_stdin_open`)
+- [ ] Left over: the GUI showing the build as done, and its Cancel (Linux and Windows), not tried since that change
 
 ## Don't name the game anywhere (2026-11-26)
 
@@ -675,7 +673,8 @@ The differences live in `host/hos_port.h` / `hos_port.c`:
 - [x] The libraries for MinGW, the C++ under MinGW, and runs under wine with the window, sound, renderer and movie
 - [ ] Run it on Windows itself: boot the day-1 save to the island with the window, sound, a gamepad and the F1 menu,
       with the save in `%APPDATA%\oranges\saves\01006F8002326000\device`. `VK_EXT_external_memory_host` is on
-      NVIDIA's and AMD's Windows drivers
+      NVIDIA's and AMD's Windows drivers. (2026-11-29: a port built on Windows 11 runs a new game headless for 40 s at
+      30.0 fps; the window, sound, gamepad, menu and the day-1 save are still to try)
 - [x] The Python side on Windows, under wine (2026-11-24): `python -m oranges.wintools` (new) fetches the embeddable
       Python 3.14.10 (with lz4's wheel) and llvm-mingw's Windows release (LLVM 23.1.6), SHA-256s pinned, into
       `~/.local/opt/oranges-wintools` (955 MB; on Windows `%LOCALAPPDATA%\oranges\wintools`, as the library
@@ -687,13 +686,26 @@ The differences live in `host/hos_port.h` / `hos_port.c`:
       30 fps. The libraries' `.pc` files are read by `oranges/pkgconf.py` (new) now, not pkg-config, for the prefix:
       a build on Windows needs no MSYS2, and the prefix may move (FFmpeg's `.pc` files hold absolute paths, which
       `--define-prefix` left as they were). Recipe in CLAUDE.md
-- [ ] The same on Windows itself (the lift's and the build's times there; MSYS2's CLANG64 shell is the other way,
-      untried)
+- [x] The same on Windows itself (2026-11-29, Windows 11, 16 threads, 32 GB): the lift 95 s, the 267 objects 9 min with
+      the build held to 7 GB of memory (4 compiles at a time)
+- [ ] MSYS2's CLANG64 shell, the other way, untried
 - [x] Tools found on Windows without environment variables (2026-11-27, from a first try in a Windows VM, where
       `oranges.mingw` stopped looking for `/opt/llvm-mingw`): `oranges.mingw_dir` takes wintools' llvm-mingw,
       `oranges.kit` hands it to the kit (`LONGSHOT_MINGW`), and `oranges.mingw` leaves FFmpeg out on Windows (its
       configure and make can't run there) unless the prefix holds one. Checked under wine with the Windows Python: the
-      compilers found, `a64emit.dll` built, the setup GUI built. Not yet on Windows itself
+      compilers found, `a64emit.dll` built, the setup GUI built. On Windows itself
+      since (2026-11-29), with an LLVM for Visual Studio's on PATH: llvm-mingw comes before PATH there, and
+      `oranges.release windows` uses wintools' whatever `CC`, `CXX` and `ORANGES_MINGW` say
+- [x] The build on Windows itself, what failed there (2026-11-29):
+  - Compiles crashed when Windows refused memory (it has a commit limit, no OOM killer). The lift runs in a process of
+    its own (`make.run_lift`: 3.4 GB stayed taken during the compiles), the default jobs count the memory free to
+    commit (`build.default_jobs`), and a compile that crashes or runs out of memory is tried again with fewer at a time
+    (`build._Slots`), failing the build only when it fails alone. Checked with the pipeline held to 7 GB: 9 compiles at
+    a time became 4, and the build finished. Errors keep their start (clang's reason), and clang leaves no preprocessed
+    copy of the lifted C in the temp folder (`-fno-crash-diagnostics`)
+  - Every tool opened a console window under the GUI's pythonw: they get a hidden console (`NO_WINDOW`), and the lift
+    runs on `python.exe`. Checked with pythonw and no console: no window over a whole build
+  - The link's command was too long for Windows in a deep folder: the objects go in a response file
 - [ ] FFmpeg for a build made only on Windows (prebuilt DLLs, or building it in an MSYS2 shell): without it the movies
       are skipped. Check that the port gets past the opening movie without FFmpeg
 - [ ] A fresh Windows fails the downloads with `CERTIFICATE_VERIFY_FAILED` (seen from GitHub's asset server: Python
@@ -798,8 +810,9 @@ its window and sound. The Windows release does the same under wine: its pipeline
 - [ ] The Linux toolchain needs the player's zlib and libstdc++ (every desktop distribution has them; a container
       image may not); the release's own Python and clang are untested on distributions other than this one and
       Ubuntu 22.04 (Fedora, Arch, SteamOS: try them in containers)
-- [ ] The Windows release on Windows itself (task 1's open item), and its first lift there builds nothing (the
-      translator is prebuilt): check it
+- [x] The Windows release's pipeline on Windows itself (2026-11-29): a release built on Windows, its own Python run as
+      the GUI runs it, makes the port from the `.nup` (the RomFS was there already); its lift builds nothing
+- [ ] The Windows release's GUI on Windows itself: a build clicked through from start to end, and Cancel
 - [ ] Where releases are published and how the GUI learns of a new one (none yet). Updating oranges never downloads
       anything of the game.
 - [ ] Smaller: read the RomFS from the `.nup` in place rather than extracting 10 GB (`Nup` streams files; check
@@ -834,6 +847,9 @@ Why here: a player expects it, and the renderer already reads the picture back.
 - [ ] Build the host code with warnings on (it uses `-Wno-everything` along with the lifted C today)
 - [ ] A scheduler that honours priorities (core numbers are reported now, but every guest thread still runs freely on
       its own host thread), if a wall turns out to depend on it (the Resource Memory crash did not: other cores)
+- [ ] Six tests fail on Windows (2026-11-29; they did before the fixes of that day too): `test_drive` (3),
+      `test_host_menu`, `test_release` (a symlink read back with backslashes) and `test_shaders` (the checked-in
+      headers don't match their sources in a Windows checkout; line endings, probably)
 - [ ] Tests for the host side where they can run without the game (NVN object layouts, the audio mixer's buffer
       release, the `nn::time` calendar conversions)
 
